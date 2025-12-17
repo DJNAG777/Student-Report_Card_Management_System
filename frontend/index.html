@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Grade Card Management System</title>
+<style>
+:root{--bg:#f6f8fb;--card:#fff;--accent:#0b6df1;--muted:#6b7280;--danger:#e53935;--success:#10b981;--gap:12px;--radius:10px}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;background:var(--bg);color:#111}
+.container{max-width:960px;margin:20px auto;padding:16px}
+.card{background:var(--card);border-radius:var(--radius);padding:16px;box-shadow:0 6px 18px rgba(12,18,28,0.06)}
+.header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.brand{font-weight:700;color:var(--accent)}
+.form-row{display:flex;flex-direction:column;margin-bottom:10px}
+.input{padding:10px;border:1px solid #e6e9ef;border-radius:8px;font-size:14px}
+.input:focus{outline:3px solid rgba(11,109,241,0.12);border-color:var(--accent)}
+.btn{background:var(--accent);color:#fff;padding:10px 12px;border-radius:8px;border:0;cursor:pointer}
+.btn.secondary{background:#fff;color:var(--accent);border:1px solid #e6e9ef}
+.small{font-size:13px;color:var(--muted)}
+.row{display:flex;gap:12px}
+.column{flex:1}
+.nav{display:flex;gap:8px;align-items:center}
+.link{font-size:14px;color:var(--accent);cursor:pointer}
+.toast{position:fixed;right:16px;bottom:16px;background:#111;color:#fff;padding:12px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,0.15);display:none}
+.table{width:100%;border-collapse:collapse}
+.table th,.table td{padding:8px;border-bottom:1px solid #f1f3f6;text-align:left}
+.progress{height:8px;background:#eef3ff;border-radius:99px;overflow:hidden}
+.progress > i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),#7cc1ff);transition:width .8s}
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.4);display:none;align-items:center;justify-content:center;z-index:60}
+.modal{background:var(--card);padding:16px;border-radius:10px;max-width:920px;width:100%}
+@media(max-width:600px){.container{padding:10px;margin:8px}.row{flex-direction:column}}
+.user-badge{display:inline-block;padding:6px 8px;border-radius:999px;background:#f1f7ff;color:var(--accent);font-weight:600}
+</style>
+</head>
+<body>
+<div class="container"><div id="app"></div></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="modalBackdrop" class="modal-backdrop" tabindex="-1" aria-hidden="true"><div class="modal card" role="dialog" aria-modal="true" id="modalContent"></div></div>
+
+<script>
+/*
+  UPDATED index.html
+  - Only two roles: faculty & admin
+  - Faculty & Admin can upload single or multiple PDFs
+  - Admin can activate/deactivate accounts and view users list
+  - Mock API included for offline/demo (set USE_API = false to use mock)
+  - Uses API_BASE when USE_API = true
+*/
+
+const API_BASE = 'http://localhost:4000';
+const USE_API = true; // set to false to use demo/mock mode
+
+// In-memory store for demo/mock mode and runtime session
+let store = { users: [], sessions: null, currentUser: null };
+
+// Demo seed data (used when USE_API === false)
+function nowISO(){ return new Date().toISOString(); }
+function seedLocal(){
+  const pw = 'Password#123';
+  store.users = [
+    { _id: 'u_admin', id:'u_admin', role:'admin', fullName:'Alice Admin', email:'alice.admin@example.com', password: pw, active:true },
+    { _id: 'u_fac1', id:'u_fac1', role:'faculty', fullName:'Dr. Bob Mentor', email:'bob.mentor@example.com', password: pw, active:true, faculty:{ department:'CSE', areaOfInterest:'Distributed Systems' }, uploads:[] },
+    { _id: 'u_fac2', id:'u_fac2', role:'faculty', fullName:'Prof. Chetan', email:'chetan.fac@example.com', password: pw, active:false, faculty:{ department:'ECE', areaOfInterest:'Comm' }, uploads:[] }
+  ];
+}
+if(!USE_API) seedLocal();
+
+// Helpers
+function $(sel, root=document){ return root.querySelector(sel); }
+function showToast(msg, ok=true){ const t = $('#toast'); t.textContent = msg; t.style.background = ok ? 'rgba(0,0,0,0.85)' : 'rgba(229,57,53,0.95)'; t.style.display='block'; setTimeout(()=>t.style.display='none',3000); }
+function openModal(html){ const mb = document.getElementById('modalBackdrop'); const mc = document.getElementById('modalContent'); mc.innerHTML = html; mb.style.display='flex'; mb.focus(); }
+function closeModal(){ document.getElementById('modalBackdrop').style.display='none'; }
+document.getElementById('modalBackdrop').addEventListener('click', (e)=>{ if(e.target.id==='modalBackdrop') closeModal(); });
+
+// Router
+let route = 'login';
+function navigate(to){ route = to; render(); }
+
+// API helpers
+async function apiPost(path, body, opts = {}) {
+  if(!USE_API) return mockApiPost(path, body);
+  const url = API_BASE + path;
+  const headers = opts.headers || {};
+  let bodyToSend = body;
+  if(!(body instanceof FormData)) headers['Content-Type'] = 'application/json';
+  const token = store.sessions?.token;
+  if(token) headers['Authorization'] = 'Bearer ' + token;
+  const init = { method: 'POST', headers };
+  init.body = (body instanceof FormData) ? body : JSON.stringify(body);
+  const resp = await fetch(url, init);
+  return resp.json();
+}
+async function apiGet(path) {
+  if(!USE_API) return mockApiGet(path);
+  const url = API_BASE + path;
+  const headers = {};
+  const token = store.sessions?.token;
+  if(token) headers['Authorization'] = 'Bearer ' + token;
+  const resp = await fetch(url, { headers });
+  return resp.json();
+}
+
+// Mock API for offline/demo usage
+function findUserByEmail(email){ return store.users.find(u=>u.email.toLowerCase()===email.toLowerCase()); }
+async function mockApiPost(path, body){
+  // auth
+  if(path==='/api/auth/signup'){
+    const { role, fullName, email, password, facultyFields } = body;
+    if(findUserByEmail(email)) return { error:'Email already exists' };
+    const id = 'u'+(Math.random().toString(36).slice(2,9));
+    const user = { _id:id, id, role, fullName, email, password, active: role==='admin'? true : false }; // faculty default deactivate? keep active true for demo
+    if(role==='faculty'){ user.faculty = { department: facultyFields?.department||'', areaOfInterest: facultyFields?.areaOfInterest||'' }; user.uploads = []; user.active = true; }
+    if(role==='admin') user.active = true;
+    store.users.push(user);
+    return { user, token:'mocktoken' };
+  }
+  if(path==='/api/auth/login'){
+    const { email, password } = body;
+    const u = findUserByEmail(email);
+    if(!u || u.password!==password) return { error:'Invalid credentials' };
+    if(u.active === false) return { error:'Account is deactivated' };
+    store.sessions = { userId: u.id, token:'mocktoken' };
+    return { user: u, token: 'mocktoken' };
+  }
+
+  // upload endpoint for PDFs (accepts FormData with multiple 'pdfs' entries)
+  if(path==='/api/upload/pdf'){
+    // Simulate server-side parsing and return pdfPath entries
+    // body may be FormData in real mode; in mock we don't get the files, but we'll simulate
+    const now = nowISO();
+    const fakePaths = [];
+    // create 1..3 fake files
+    const count = 1 + Math.floor(Math.random()*3);
+    for(let i=0;i<count;i++){
+      fakePaths.push(`/uploads/demo-${Date.now()}-${i}.pdf`);
+    }
+    return { ok:true, uploaded: fakePaths };
+  }
+
+  // NL search
+  if(path==='/api/search/nl'){
+    const q = (body && body.text) ? body.text : '';
+    // naive demo: return all faculties as "students" for search view
+    const results = store.users.filter(u=>u.role==='faculty').map(u=>({
+      name: u.fullName,
+      roll: u.id,
+      pdfPath: (u.uploads && u.uploads[0]) || '',
+      subjectResult: null,
+      requestedSPI: null,
+      requestedCPI: null
+    }));
+    return { ok:true, results };
+  }
+
+  // LLM assistant demo
+  if(path==='/api/llm/ask'){
+    const { text } = body;
+    return { reply: `Assistant (demo) reply to: "${text.slice(0,160)}${text.length>160?'...':''}"` };
+  }
+
+  // admin toggle (simulate both endpoints)
+  if(path.startsWith('/api/users/deactivate/')){
+    const id = path.split('/').pop();
+    const u = store.users.find(x=>x._id===id || x.id===id);
+    if(!u) return { error:'User not found' };
+    u.active = !u.active;
+    return { ok:true, status: u.active ? 'active':'deactivated' };
+  }
+  if(path.startsWith('/api/users/') && path.endsWith('/toggle-status')){
+    const id = path.split('/')[3];
+    const u = store.users.find(x=>x._id===id || x.id===id);
+    if(!u) return { error:'User not found' };
+    u.active = !u.active;
+    return { ok:true, status: u.active ? 'active':'deactivated' };
+  }
+
+  return { error:'Unknown mock route '+path };
+}
+function mockApiGet(path){
+  if(path==='/api/users'){
+    // return copy to simulate server response
+    return { users: store.users.map(u=>({ ...u })) };
+  }
+  if(path.startsWith('/api/users/')){
+    const id = path.split('/').pop();
+    const u = store.users.find(x=>x._id===id || x.id===id);
+    if(!u) return { error:'Not found' };
+    return { user: { ...u } };
+  }
+  if(path.startsWith('/api/search')){
+    const q = new URLSearchParams(path.split('?')[1]).get('q')||'';
+    const results = store.users.filter(u=>u.role==='faculty').map(u=>({ ...u }));
+    return { query:q, total: results.length, results };
+  }
+  return { error:'unknown' };
+}
+
+// Utility: map API user to frontend store user
+function mapApiUserToStore(userFromApi){
+  const u = {
+    id: userFromApi.id || userFromApi._id || (userFromApi._id && userFromApi._id.toString()) || userFromApi._id,
+    role: userFromApi.role || 'faculty',
+    fullName: userFromApi.fullName || userFromApi.name || '',
+    email: userFromApi.email || '',
+    active: (typeof userFromApi.active === 'boolean') ? userFromApi.active : (userFromApi.status === 'active')
+  };
+  if(userFromApi.faculty) u.faculty = userFromApi.faculty;
+  if(userFromApi.uploads) u.uploads = userFromApi.uploads;
+  return u;
+}
+
+// View PDF helper
+window.viewPdf = function(pdfPathOrUrl){
+  if(!pdfPathOrUrl){
+    openModal('<div><h3>No PDF found</h3><p>This record has no PDF uploaded.</p><div style="text-align:right;margin-top:12px"><button class="btn" onclick="closeModal()">Close</button></div></div>');
+    return;
+  }
+  if(pdfPathOrUrl.startsWith('http://') || pdfPathOrUrl.startsWith('https://')){
+    window.open(pdfPathOrUrl, '_blank');
+    return;
+  }
+  const fullUrl = (API_BASE || '') + pdfPathOrUrl;
+  window.open(fullUrl, '_blank');
+};
+
+// UI renderers and pages
+function render(){
+  const app = document.getElementById('app');
+  app.innerHTML = '';
+  if(route === 'login'){ app.appendChild(renderLogin()); return; }
+  if(route === 'signup'){ app.appendChild(renderSignup()); return; }
+
+  const sess = store.sessions;
+  if(!sess){ route='login'; render(); return; }
+  let user = store.currentUser;
+  if(!user){ route='login'; render(); return; }
+
+  if(user.role==='faculty') app.appendChild(renderFacultyDashboard(user));
+  else if(user.role==='admin') app.appendChild(renderAdminDashboard(user));
+  else { route='login'; render(); }
+}
+
+// LOGIN
+function renderLogin(){
+  const card = document.createElement('div'); card.className='card';
+  card.innerHTML = `
+    <div class="header">
+      <div><div class="brand">Grade Card System</div><div class="small">Login to continue</div></div>
+      <div class="nav"><a class="link" onclick="navigate('signup')">Sign Up</a></div>
+    </div>
+    <div class="form-row"><label>Email</label><input id="email" class="input" type="email" /></div>
+    <div class="form-row"><label>Password</label><input id="password" class="input" type="password" /></div>
+    <div class="row"><button id="loginBtn" class="btn">Login</button><button class="btn secondary" onclick="navigate('signup')">Sign Up</button></div>
+  `;
+  setTimeout(()=>{ $('#loginBtn',card).addEventListener('click', async ()=>{
+    const email = $('#email',card).value.trim(); const password = $('#password',card).value;
+    if(!email || !password){ showToast('Please provide email and password', false); return; }
+    const res = await apiPost('/api/auth/login', { email, password });
+    if(res.error){ showToast(res.error, false); return; }
+    const token = res.token || res.accessToken || 'tok';
+    const user = res.user || res;
+    // store
+    store.sessions = { userId: user.id || user._id || user._id?.toString(), token };
+    store.currentUser = mapApiUserToStore(user);
+    // persist
+    try{ localStorage.setItem('scrs_session', JSON.stringify(store.sessions)); }catch(e){}
+    showToast('Welcome '+ (store.currentUser.fullName || user.email));
+    navigate(store.currentUser.role || user.role || 'login');
+  }); },0);
+  return card;
+}
+
+// SIGNUP (faculty & admin only)
+function renderSignup(){
+  const card = document.createElement('div'); card.className='card';
+  card.innerHTML = `<div class="header"><div><div class="brand">Sign Up</div><div class="small">Create an account (Faculty / Admin)</div></div><div class="nav"><a class="link" onclick="navigate('login')">Back to Login</a></div></div>`;
+  const f = document.createElement('div');
+  f.innerHTML = `
+    <div class="form-row"><label>Role</label><div class="row"><label><input type="radio" name="role" value="faculty" checked /> Faculty</label><label><input type="radio" name="role" value="admin" /> Admin</label></div></div>
+    <div class="form-row"><label>Full name</label><input id="su_name" class="input" /></div>
+    <div class="form-row"><label>Email</label><input id="su_email" class="input" type="email" /></div>
+    <div class="form-row"><label>Password</label><input id="su_pass" class="input" type="password" /></div>
+    <div class="form-row"><label>Confirm Password</label><input id="su_pass2" class="input" type="password" /></div>
+    <div id="roleExtras"></div>
+    <div class="row"><button id="suBtn" class="btn">Sign Up</button><button class="btn secondary" onclick="navigate('login')">Cancel</button></div>
+  `;
+  card.appendChild(f);
+
+  function renderExtras(){
+    const role = card.querySelector('input[name="role"]:checked').value; const container = $('#roleExtras', card);
+    container.innerHTML = '';
+    if(role==='faculty') container.innerHTML = `
+      <div class="form-row"><label>Department</label><input id="su_dept" class="input" /></div>
+      <div class="form-row"><label>Area of Interest</label><input id="su_interest" class="input" /></div>
+    `;
+  }
+  card.querySelectorAll('input[name="role"]').forEach(r=>r.addEventListener('change', renderExtras));
+  renderExtras();
+
+  setTimeout(()=>{ $('#suBtn', card).addEventListener('click', async ()=>{
+    const role = card.querySelector('input[name="role"]:checked').value;
+    const fullName = $('#su_name',card).value.trim(); const email = $('#su_email',card).value.trim();
+    const password = $('#su_pass',card).value; const pass2 = $('#su_pass2',card).value;
+    if(!fullName || !email || !password){ showToast('Please fill required fields', false); return; }
+    if(password.length < 6){ showToast('Password at least 6 chars', false); return; }
+    if(password !== pass2){ showToast('Passwords do not match', false); return; }
+    const payload = { role, fullName, email, password };
+    if(role==='faculty') payload.facultyFields = { department: $('#su_dept',card).value.trim(), areaOfInterest: $('#su_interest',card).value.trim() };
+    const res = await apiPost('/api/auth/signup', payload);
+    if(res.error){ showToast(res.error, false); return; }
+    const token = res.token || 'mocktoken';
+    const user = res.user || res;
+    store.sessions = { userId: user.id || user._id, token };
+    store.currentUser = mapApiUserToStore(user);
+    try{ localStorage.setItem('scrs_session', JSON.stringify(store.sessions)); }catch(e){}
+    showToast('Signup successful');
+    navigate(store.currentUser.role || user.role || 'login');
+  }); },0);
+  return card;
+}
+
+// FACULTY DASHBOARD - can upload single/multiple PDFs
+function renderFacultyDashboard(user){
+  const wrap = document.createElement('div'); wrap.innerHTML = `<div class="header"><div><div class="brand">Faculty Dashboard</div><div class="small">${user.fullName} — ${user.faculty?.department||''}</div></div><div class="nav"><a class="link" onclick="logout()">Logout</a></div></div>`;
+  const card = document.createElement('div'); card.className='card';
+  card.innerHTML = `
+    <h3>Your Tools</h3>
+    <div style="margin-bottom:12px">
+      <div class="small">Upload one or more PDF report cards (this will be associated with your account)</div>
+      <input id="fac_fileInput" type="file" accept="application/pdf" multiple style="margin-top:8px" />
+      <div style="margin-top:8px"><button id="facUploadBtn" class="btn">Upload PDFs</button></div>
+      <div id="facUploadStatus" class="small" style="margin-top:8px"></div>
+    </div>
+
+    <hr style="margin:12px 0">
+
+    <div class="form-row"><label>Search (natural language)</label><input id="fac_q" class="input" placeholder="e.g. top 5 students of semester 4 with CPI > 8" /></div>
+    <div style="margin-top:8px" class="row"><button id="facSearch" class="btn">Search</button><button id="facAssist" class="btn secondary">Ask Assistant</button></div>
+    <div id="facResults" style="margin-top:12px"></div>
+  `;
+  wrap.appendChild(card);
+
+  // Upload handler (single or multiple)
+  $('#facUploadBtn', card).addEventListener('click', async ()=>{
+    const fi = $('#fac_fileInput', card);
+    if(!fi.files || fi.files.length === 0){ showToast('Select one or more PDF files', false); return; }
+    const files = Array.from(fi.files);
+    // validate files
+    for(const f of files) {
+      if(f.type !== 'application/pdf'){ showToast('Only PDF allowed', false); return; }
+      if(f.size > 30*1024*1024){ showToast('File too large (max 30MB each)', false); return; }
+    }
+    const status = $('#facUploadStatus', card); status.textContent = 'Uploading...';
+    const prog = document.createElement('div'); prog.className='progress'; prog.style.marginTop='8px'; prog.innerHTML = '<i></i>'; card.appendChild(prog);
+    setTimeout(()=> prog.firstChild.style.width='40%', 20);
+
+    try{
+      const form = new FormData();
+      // append every file with same key 'pdfs'
+      files.forEach(f => form.append('pdfs', f, f.name));
+      // include optional metadata to link uploads to faculty when server expects it
+      form.append('uploadedBy', store.currentUser?.id || '');
+      const res = await apiPost('/api/upload/pdf', form);
+      prog.firstChild.style.width='100%';
+      setTimeout(()=> prog.remove(), 300);
+      if(res.error){ showToast(res.error, false); status.textContent=''; return; }
+      status.textContent = 'Upload complete';
+      showToast('Upload complete');
+    }catch(e){
+      console.error(e);
+      prog.remove();
+      status.textContent = '';
+      showToast('Upload failed', false);
+    }
+  });
+
+  // Search
+  $('#facSearch', card).addEventListener('click', async ()=>{
+    const q = $('#fac_q', card).value.trim();
+    if(!q){ showToast('Enter a search query', false); return; }
+    try{
+      const res = await apiPost('/api/search/nl', { text: q });
+      if(res.error){ showToast(res.error, false); return; }
+      displayResults(res.results || [], '#facResults');
+    }catch(e){ console.error(e); showToast('Search failed', false); }
+  });
+
+  // Assistant
+  $('#facAssist', card).addEventListener('click', async ()=>{
+    const q = $('#fac_q', card).value.trim();
+    if(!q){ showToast('Enter a prompt for assistant', false); return; }
+    const res = await apiPost('/api/llm/ask', { text: q });
+    if(res.error){ showToast(res.error, false); return; }
+    const reply = res.reply || JSON.stringify(res);
+    openModal(`<div><h3>Assistant</h3><pre style="white-space:pre-wrap">${escapeHtml(reply)}</pre><div style="text-align:right;margin-top:12px"><button class="btn" onclick="closeModal()">Close</button></div></div>`);
+  });
+
+  return wrap;
+}
+
+// ADMIN DASHBOARD - upload (single/multiple) + user management
+function renderAdminDashboard(user){
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `<div class="header"><div><div class="brand">Admin Dashboard</div><div class="small">${user.fullName}</div></div><div class="nav"><a class="link" onclick="logout()">Logout</a></div></div>`;
+  const card = document.createElement('div'); card.className='card';
+  card.innerHTML = `
+    <h3>Upload Grade Cards (single or multiple PDFs)</h3>
+    <div class="small">Admin may upload files to be associated with a specific faculty (optional: specify faculty id below)</div>
+    <div style="margin-top:8px">
+      <input id="admin_fileInput" type="file" accept="application/pdf" multiple />
+      <div style="margin-top:8px">
+        <input id="admin_targetId" class="input" placeholder="Associate uploads with user id (optional)"/>
+      </div>
+      <div style="margin-top:8px"><button id="adminUploadBtn" class="btn">Upload PDFs</button></div>
+      <div id="adminUploadStatus" class="small" style="margin-top:8px"></div>
+    </div>
+
+    <hr style="margin:14px 0">
+
+    <div class="form-row"><label>Search (Natural Language)</label><input id="admin_q" class="input" placeholder="e.g. find Rahul CPI semester 5" /></div>
+    <div style="margin-top:8px" class="row"><button id="adminSearch" class="btn">Search</button><button id="adminAssist" class="btn secondary">Ask Assistant</button></div>
+
+    <div id="adminResults" style="margin-top:12px"></div>
+
+    <hr style="margin:14px 0">
+
+    <h3>Users</h3>
+    <div id="userTable"></div>
+  `;
+  wrap.appendChild(card);
+
+  // Upload handler
+  $('#adminUploadBtn', card).addEventListener('click', async ()=>{
+    const fi = $('#admin_fileInput', card);
+    if(!fi.files || fi.files.length === 0){ showToast('Select PDF files to upload', false); return; }
+    const files = Array.from(fi.files);
+    for(const f of files){
+      if(f.type !== 'application/pdf'){ showToast('Only PDFs allowed', false); return; }
+      if(f.size > 30*1024*1024){ showToast('File too large (max 30MB each)', false); return; }
+    }
+    const targetId = $('#admin_targetId', card).value.trim();
+    const status = $('#adminUploadStatus', card); status.textContent = 'Uploading...';
+    const prog = document.createElement('div'); prog.className='progress'; prog.style.marginTop='8px'; prog.innerHTML = '<i></i>'; card.appendChild(prog);
+    setTimeout(()=> prog.firstChild.style.width='40%', 20);
+
+    try{
+      const form = new FormData();
+      files.forEach(f => form.append('pdfs', f, f.name));
+      if(targetId) form.append('targetUserId', targetId);
+      form.append('uploadedBy', store.currentUser?.id || '');
+      const res = await apiPost('/api/upload/pdf', form);
+      prog.firstChild.style.width='100%';
+      setTimeout(()=> prog.remove(), 300);
+      if(res.error){ showToast(res.error, false); status.textContent=''; return; }
+      status.textContent = 'Upload complete';
+      showToast('Upload complete');
+      // optionally refresh users list to show new uploads (if backend returns such data)
+      loadUsers();
+    }catch(e){
+      console.error(e); prog.remove(); status.textContent=''; showToast('Upload failed', false);
+    }
+  });
+
+  // Search
+  $('#adminSearch', card).addEventListener('click', async ()=>{
+    const q = $('#admin_q', card).value.trim();
+    if(!q){ showToast('Enter query', false); return; }
+    try{
+      const res = await apiPost('/api/search/nl', { text: q });
+      if(res.error){ showToast(res.error, false); return; }
+      displayResults(res.results || [], '#adminResults');
+    }catch(e){ console.error(e); showToast('Search failed', false); }
+  });
+
+  // Assistant
+  $('#adminAssist', card).addEventListener('click', async ()=>{
+    const q = $('#admin_q', card).value.trim();
+    if(!q){ showToast('Enter query', false); return; }
+    const res = await apiPost('/api/llm/ask', { text: q });
+    if(res.error) return showToast(res.error, false);
+    openModal(`<div><h3>Assistant</h3><pre style="white-space:pre-wrap">${escapeHtml(res.reply)}</pre><div style="text-align:right;margin-top:12px"><button class="btn" onclick="closeModal()">Close</button></div></div>`);
+  });
+
+  // Users table & actions
+  async function loadUsers(){
+    const wrap = $('#userTable', card); wrap.innerHTML = '';
+    try{
+      const res = await apiGet('/api/users');
+      if(res.error){ wrap.innerHTML = '<div class="small">Failed to load users</div>'; return; }
+      const users = res.users || [];
+      if(users.length === 0){ wrap.innerHTML = '<div class="small">No users</div>'; return; }
+
+      const tbl = document.createElement('table'); tbl.className='table';
+      tbl.innerHTML = `<thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>`;
+      const tbody = document.createElement('tbody');
+
+      users.forEach(u=>{
+        const tr = document.createElement('tr');
+        const active = (typeof u.active === 'boolean') ? u.active : (u.status === 'active');
+        tr.innerHTML = `
+          <td>${escapeHtml(u.fullName || u.name || '')}</td>
+          <td>${escapeHtml(u.email || '')}</td>
+          <td>${escapeHtml(u.role || '')}</td>
+          <td>${active ? 'active' : '<span style="color:#b91c1c">deactivated</span>'}</td>
+          <td>
+            <button class="btn" data-id="${u._id || u.id}" data-action="view">View</button>
+            <button class="btn secondary" data-id="${u._id || u.id}" data-action="toggle">${active ? 'Deactivate' : 'Activate'}</button>
+            <button class="btn secondary" data-id="${u._id || u.id}" data-action="impersonate">Search As</button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      tbl.appendChild(tbody);
+      wrap.appendChild(tbl);
+
+      // attach events
+      wrap.querySelectorAll('button').forEach(btn=>{
+        btn.addEventListener('click', async (e)=>{
+          const id = btn.dataset.id; const action = btn.dataset.action;
+          if(action === 'view') return viewUser(id);
+          if(action === 'toggle') return toggleStatus(id);
+          if(action === 'impersonate'){
+            const usersList = users;
+            const u = usersList.find(x => (x._id === id) || (x.id === id));
+            if(!u) return showToast('User not found', false);
+            $('#admin_q', card).value = `${u.fullName || u.name}`;
+            $('#admin_q', card).focus();
+          }
+        });
+      });
+    }catch(e){ console.error(e); wrap.innerHTML = '<div class="small">Error loading users</div>'; }
+  }
+
+  async function viewUser(id){
+    const res = await apiGet(`/api/users/${id}`);
+    if(res.error) return showToast('User not found', false);
+    const u = res.user || res;
+    openModal(`
+      <h3>${escapeHtml(u.fullName || u.name || '')}</h3>
+      <p><b>Email:</b> ${escapeHtml(u.email || '')}</p>
+      <p><b>Role:</b> ${escapeHtml(u.role || '')}</p>
+      <p><b>Status:</b> ${(u.active || u.status === 'active') ? 'active' : 'deactivated'}</p>
+      <div style="text-align:right;margin-top:12px"><button class="btn" onclick="closeModal()">Close</button></div>
+    `);
+  }
+
+  async function toggleStatus(id){
+    openModal(`
+      <h3>Confirm</h3>
+      <p>Are you sure you want to toggle activation for this account?</p>
+      <div style="text-align:right;margin-top:12px">
+        <button id="confirmToggle" class="btn">Yes</button>
+        <button class="btn secondary" onclick="closeModal()">Cancel</button>
+      </div>
+    `);
+    document.getElementById('confirmToggle').addEventListener('click', async ()=>{
+      // Try endpoint variants: /api/users/deactivate/:id or /api/users/:id/toggle-status
+      let res = await apiPost(`/api/users/deactivate/${id}`, {});
+      if(res && res.error){
+        res = await apiPost(`/api/users/${id}/toggle-status`, {});
+      }
+      if(res && res.error){ showToast('Failed to update', false); return; }
+      showToast('Status updated');
+      closeModal();
+      loadUsers();
+    });
+  }
+
+  loadUsers();
+  return wrap;
+}
+
+// Common display of search results
+function displayResults(results, selector){
+  const out = document.querySelector(selector);
+  out.innerHTML = '';
+  if(!results || results.length === 0){ out.innerHTML = '<div class="small">No results</div>'; return; }
+  results.forEach(item=>{
+    const name = item.name || item.fullName || '';
+    const roll = item.roll || item.id || '';
+    const pdf = item.pdfPath || item.pdf || '';
+    let html = `<div class="card" style="margin-top:12px"><div><b>Name:</b> ${escapeHtml(name)}</div><div><b>Roll:</b> ${escapeHtml(roll)}</div>`;
+    if(item.subjectResult){
+      html += `<div><b>Subject:</b> ${escapeHtml(item.subjectResult.name)}</div><div><b>Grade:</b> ${escapeHtml(item.subjectResult.grade)}</div><div><b>Credit:</b> ${escapeHtml(String(item.subjectResult.credit))}</div><div><b>Semester:</b> ${escapeHtml(String(item.subjectResult.semester))}</div>`;
+    }
+    if(item.requestedSPI != null) html += `<div><b>SPI:</b> ${escapeHtml(String(item.requestedSPI))}</div>`;
+    if(item.requestedCPI != null) html += `<div><b>CPI:</b> ${escapeHtml(String(item.requestedCPI))}</div>`;
+    html += `<div style="margin-top:8px"><button class="btn" onclick='viewPdf("${pdf||''}")'>View PDF</button></div></div>`;
+    out.innerHTML += html;
+  });
+}
+
+// escape html
+function escapeHtml(s){ if(!s) return ''; return s.toString().replace(/[&<>"']/g, (m)=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[m]); }
+
+// logout
+function logout(){ store.sessions = null; store.currentUser = null; try{ localStorage.removeItem('scrs_session'); }catch(e){} showToast('Logged out'); navigate('login'); }
+
+// Init: restore session if present (tokens stored in localStorage)
+(function init(){
+  if(!USE_API) seedLocal();
+  try{
+    const raw = localStorage.getItem('scrs_session');
+    if(raw){
+      store.sessions = JSON.parse(raw);
+      // In a real app you'd verify token with server; here assume currentUser is not present until login/refresh
+      // To keep UI usable we won't auto-fetch currentUser here.
+    }
+  }catch(e){}
+  render();
+})();
+
+</script>
+</body>
+</html>
